@@ -33,6 +33,12 @@ type fakeEdge struct {
 	refuseBody    string
 	refuseProblem bool
 	metadataHits  int
+	// metadataDelay holds the encryption document that long; metadataStatus answers it with that status
+	// instead (the edge could not reach the runtime); metadataSigner signs it with another key (a document
+	// the router must refuse)
+	metadataDelay  time.Duration
+	metadataStatus int
+	metadataSigner *Signer
 }
 
 type fakeEdgeRequest struct {
@@ -57,8 +63,23 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 		case r.URL.Path == EncryptionMetadataPath:
 			e.mu.Lock()
 			e.metadataHits++
+			delay, status, signWith := e.metadataDelay, e.metadataStatus, e.metadataSigner
 			e.mu.Unlock()
-			document, err := encryption.SignedMetadata(signer, modelID, now())
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			// the edge's clock, as the real edge's Date header gives it
+			w.Header().Set("Date", now().UTC().Format(http.TimeFormat))
+			if status != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"code":"encryption_unavailable","message":"Encrypted inference is unavailable"}}`))
+				return
+			}
+			if signWith == nil {
+				signWith = signer
+			}
+			document, err := e.encryptionNow().SignedMetadata(signWith, modelID, now())
 			if err != nil {
 				http.Error(w, err.Error(), 500)
 				return
@@ -89,7 +110,7 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 				_, _ = w.Write([]byte(body))
 				return
 			}
-			current, _ := encryption.keys()
+			current, _ := e.encryptionNow().keys()
 			hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
 			if !hex64.MatchString(r.Header.Get(protocol.EncapsulatedKeyHeader)) || r.Header.Get(editionKeyIDHeader) != current.keyID || !regexp.MustCompile(`^[A-Za-z0-9_-]{8,128}$`).MatchString(r.Header.Get(editionRequestIDHeader)) || r.Header.Get("Content-Type") != "application/octet-stream" {
 				http.Error(w, `{"error":{"code":"encryption_required","message":"use the encrypted client"}}`, 400)
@@ -150,7 +171,7 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 				_, _ = w.Write([]byte(body))
 				return
 			}
-			current, _ := encryption.keys()
+			current, _ := e.encryptionNow().keys()
 			if r.Header.Get(editionKeyIDHeader) != current.keyID || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(r.Header.Get(imageAskedHeader)) {
 				http.Error(w, `{"error":{"code":"encryption_required","message":"use the encrypted client"}}`, 400)
 				return
@@ -184,6 +205,14 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 	}))
 	t.Cleanup(e.server.Close)
 	return e
+}
+
+// encryptionNow is the runtime's encryption as it stands: a test may give the runtime a new key, as a
+// restart does.
+func (e *fakeEdge) encryptionNow() *Encryption {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.encryption
 }
 
 func (e *fakeEdge) requests() []fakeEdgeRequest {

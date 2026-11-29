@@ -40,8 +40,23 @@ const (
 	editionRequestMax = 32 << 20
 	// editionHeaderTime is how long the edge may hold a request in line before answering.
 	editionHeaderTime = 180 * time.Second
-	// editionKeyRefresh is how long before its expiry a cached key is fetched again.
-	editionKeyRefresh      = 30 * time.Second
+	// editionKeyRefresh is how long before its document's end a kept key is fetched again; the key keeps
+	// serving meanwhile.
+	editionKeyRefresh = 30 * time.Second
+	// editionKeyStale is how long past its document's end the last verified key keeps serving while no new
+	// document can be had (the edge does not answer, or what it answers is refused). The runtime holds a key
+	// for a day and refuses one it no longer holds, and a key refused is never used again (forgetEditionKey);
+	// past this a request is refused rather than encrypted to a key no document has named for so long.
+	editionKeyStale = time.Hour
+	// editionKeyRetry spaces the fetches of a document that keep failing while a kept key still serves.
+	editionKeyRetry = 2 * time.Second
+	// editionKeyFetchTime bounds one fetch of the document.
+	editionKeyFetchTime = 12 * time.Second
+	// editionClockAhead is how far past this machine's clock a document may say it was issued. The document
+	// is the runtime's own (its signature is checked), so a runtime clock ahead of this machine's, or this
+	// machine's clock behind, is no reason to refuse it: on 28 Nov 2026 this machine's clock behind the
+	// runtime's refused the documents signed in their last seconds, and the edition answered 503 for hours.
+	editionClockAhead      = 10 * time.Minute
 	editionRequestIDHeader = "X-Lebrel-Request-Id"
 	editionKeyIDHeader     = "X-Lebrel-Encryption-Key-Id"
 	editionTierHeader      = "X-Lebrel-Service-Tier"
@@ -81,17 +96,21 @@ func (e EditionConfig) SigningKey() (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
-// editionKey is the runtime's encryption key as its signed document declares it, verified.
+// editionKey is the runtime's encryption key as its signed document declares it, verified: issued and
+// expires are the document's.
 type editionKey struct {
 	identity *identity.Identity
 	keyID    string
+	issued   time.Time
 	expires  time.Time
 }
 
-// verifyEditionMetadata checks the runtime's signed encryption document exactly as the encrypted
-// client does (lebrel-encrypted, verify_metadata): the envelope, the signature by the pinned key,
-// the exact set of fields, the model, a validity of at most ten minutes that includes now, the key
-// id as the digest of the HPKE configuration, and a configuration that re-marshals to itself.
+// verifyEditionMetadata checks the runtime's signed encryption document as the encrypted client does
+// (lebrel-encrypted, verify_metadata): the envelope, the signature by the pinned key, the exact set of
+// fields, the model, a validity of at most ten minutes that has not ended by now, the key id as the
+// digest of the HPKE configuration, and a configuration that re-marshals to itself. One difference: a
+// document may say it was issued up to editionClockAhead past this machine's clock (the client allows
+// thirty seconds), since a document signed by the runtime is not made false by a clock that differs.
 func verifyEditionMetadata(raw []byte, signingKey ed25519.PublicKey, now time.Time, modelID string) (*editionKey, error) {
 	if len(raw) > editionMetadataMax || len(signingKey) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid configuration size")
@@ -145,7 +164,7 @@ func verifyEditionMetadata(raw []byte, signingKey ed25519.PublicKey, now time.Ti
 	if err1 != nil || err2 != nil || expiresAt-issuedAt <= 0 || expiresAt-issuedAt > 600 {
 		return nil, errors.New("invalid validity interval")
 	}
-	if issuedAt > now.Unix()+30 || expiresAt <= now.Unix() {
+	if issuedAt > now.Add(editionClockAhead).Unix() || expiresAt <= now.Unix() {
 		return nil, errors.New("expired or future configuration")
 	}
 	if !hex64.MatchString(keyID) {
@@ -172,61 +191,214 @@ func verifyEditionMetadata(raw []byte, signingKey ed25519.PublicKey, now time.Ti
 	if err != nil || !bytes.Equal(canonical, config) {
 		return nil, errors.New("non-canonical HPKE configuration")
 	}
-	return &editionKey{identity: id, keyID: keyID, expires: time.Unix(expiresAt, 0)}, nil
+	return &editionKey{identity: id, keyID: keyID, issued: time.Unix(issuedAt, 0), expires: time.Unix(expiresAt, 0)}, nil
 }
 
-// editionKeys caches each edition route's verified key until shortly before it expires.
+// editionKeys keeps each edition route's last verified key, the one fetch of its document under way, when
+// a failed fetch may be tried again, and what is known of those fetches.
 type editionKeys struct {
-	mu   sync.Mutex
-	keys map[string]*editionKey
+	mu       sync.Mutex
+	keys     map[string]*editionKey
+	fetching map[string]*editionFetch
+	retryAt  map[string]time.Time
+	health   map[string]*editionKeyHealth
 }
 
-// editionKey is the edition's verified encryption key, fetched from the route's origin when none is
-// cached or the cached one is about to expire.
-func (s *Server) editionKey(ctx context.Context, route *Route, refresh bool) (*editionKey, error) {
-	s.editions.mu.Lock()
-	cached := s.editions.keys[route.ModelID]
-	s.editions.mu.Unlock()
+// editionFetch is one fetch of a route's document, shared by every request that waits for it; key and err
+// are written before done is closed.
+type editionFetch struct {
+	done chan struct{}
+	key  *editionKey
+	err  error
+}
+
+// editionKeyHealth is what this instance knows of one edition's key and of its fetches of the key's
+// document, for monitors (/healthz/edition): counts, moments and fixed reasons, nothing of a request.
+type editionKeyHealth struct {
+	KeyID              string           `json:"key_id,omitempty"`
+	DocumentEndsAt     int64            `json:"document_ends_at,omitempty"`
+	VerifiedAt         int64            `json:"verified_at,omitempty"`
+	Fetches            int64            `json:"fetches"`
+	Failures           map[string]int64 `json:"failures"`
+	LastFailure        string           `json:"last_failure,omitempty"`
+	LastFailureAt      int64            `json:"last_failure_at,omitempty"`
+	ServedPastDocument int64            `json:"served_past_document"`
+	RefusedKeys        int64            `json:"refused_keys"`
+	// IssuedAheadSeconds is the last verified document's issue time minus this machine's clock when it came
+	// (a few seconds behind normally: the runtime signs a document every thirty seconds); EdgeClockAheadSeconds
+	// is the edge's Date minus this machine's clock at the edge's last answer. Together they tell whose clock is off.
+	IssuedAheadSeconds    *int64 `json:"issued_ahead_seconds,omitempty"`
+	EdgeClockAheadSeconds *int64 `json:"edge_clock_ahead_seconds,omitempty"`
+}
+
+// editionKey is the key to encrypt a request to: the kept one while its document holds; from
+// editionKeyRefresh before the document's end, ONE fetch of the document for every request that needs it,
+// while the kept key goes on serving up to editionKeyStale past its document's end (the fetch under way, or
+// failing). A request with no key to use waits for that fetch. Before 1.4.7 every request fetched the
+// document for itself and a refused one cost the request: on 28 Nov 2026 the document was fetched up to 170
+// times a minute and the requests caught meanwhile were answered 503.
+func (s *Server) editionKey(ctx context.Context, route *Route) (*editionKey, error) {
 	now := s.settings.Now()
-	if cached != nil && !refresh && now.Before(cached.expires.Add(-editionKeyRefresh)) {
-		return cached, nil
+	s.editions.mu.Lock()
+	kept := s.editions.keys[route.ModelID]
+	if kept != nil && now.Before(kept.expires.Add(-editionKeyRefresh)) {
+		s.editions.mu.Unlock()
+		return kept, nil
 	}
+	usable := kept != nil && now.Before(kept.expires.Add(editionKeyStale))
+	fetch := s.editions.fetching[route.ModelID]
+	if fetch == nil && (!usable || !now.Before(s.editions.retryAt[route.ModelID])) {
+		fetch = s.startEditionFetchLocked(route)
+	}
+	if usable {
+		if !now.Before(kept.expires) {
+			s.editionHealthLocked(route.ModelID).ServedPastDocument++
+		}
+		s.editions.mu.Unlock()
+		return kept, nil
+	}
+	s.editions.mu.Unlock()
+	select {
+	case <-fetch.done:
+		return fetch.key, fetch.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("the request ended while the edition's encryption document was fetched: %w", context.Cause(ctx))
+	}
+}
+
+// startEditionFetchLocked starts the one fetch of the route's document; s.editions.mu is held.
+func (s *Server) startEditionFetchLocked(route *Route) *editionFetch {
+	if s.editions.fetching == nil {
+		s.editions.fetching = map[string]*editionFetch{}
+	}
+	fetch := &editionFetch{done: make(chan struct{})}
+	s.editions.fetching[route.ModelID] = fetch
+	go s.runEditionFetch(route, fetch)
+	return fetch
+}
+
+// runEditionFetch fetches and verifies the route's document once, on its own time (the request that started
+// it may leave; the others wait for it), keeps the key it names, and writes down how it went.
+func (s *Server) runEditionFetch(route *Route, fetch *editionFetch) {
+	ctx, cancel := context.WithTimeout(context.Background(), editionKeyFetchTime)
+	defer cancel()
+	key, edgeDate, reason, err := s.fetchEditionDocument(ctx, route)
+	now := s.settings.Now()
+	s.editions.mu.Lock()
+	health := s.editionHealthLocked(route.ModelID)
+	health.Fetches++
+	if !edgeDate.IsZero() {
+		ahead := int64(edgeDate.Sub(now) / time.Second)
+		health.EdgeClockAheadSeconds = &ahead
+	}
+	if err == nil {
+		if s.editions.keys == nil {
+			s.editions.keys = map[string]*editionKey{}
+		}
+		s.editions.keys[route.ModelID] = key
+		delete(s.editions.retryAt, route.ModelID)
+		ahead := int64(key.issued.Sub(now) / time.Second)
+		health.KeyID, health.DocumentEndsAt, health.VerifiedAt, health.IssuedAheadSeconds = key.keyID[:16], key.expires.Unix(), now.Unix(), &ahead
+	} else {
+		if s.editions.retryAt == nil {
+			s.editions.retryAt = map[string]time.Time{}
+		}
+		s.editions.retryAt[route.ModelID] = now.Add(editionKeyRetry)
+		health.Failures[reason]++
+		health.LastFailure, health.LastFailureAt = reason, now.Unix()
+	}
+	if s.editions.fetching[route.ModelID] == fetch {
+		delete(s.editions.fetching, route.ModelID)
+	}
+	s.editions.mu.Unlock()
+	if err != nil {
+		s.settings.Logger.Printf("model=%s edition key: %v", route.ModelID, err)
+	}
+	fetch.key, fetch.err = key, err
+	close(fetch.done)
+}
+
+// fetchEditionDocument reads and verifies the route's document; reason names a failure in a few fixed words
+// (for /healthz/edition), and edgeDate is the edge's Date when it answered.
+func (s *Server) fetchEditionDocument(ctx context.Context, route *Route) (key *editionKey, edgeDate time.Time, reason string, err error) {
 	signingKey, err := route.Edition.SigningKey()
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, "no signing key", err
 	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, route.Edition.Endpoint()+EncryptionMetadataPath, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, route.Edition.Endpoint()+EncryptionMetadataPath, nil)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, "no request", err
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", userAgent)
 	response, err := s.settings.HTTPClient.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("the edition's encryption document could not be fetched: %w", err)
+		return nil, time.Time{}, "edge not reached", fmt.Errorf("the edition's encryption document could not be fetched: %w", err)
 	}
 	defer response.Body.Close()
+	edgeDate, _ = http.ParseTime(response.Header.Get("Date"))
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the edition's encryption document answered HTTP %d", response.StatusCode)
+		return nil, edgeDate, fmt.Sprintf("edge answered HTTP %d", response.StatusCode), fmt.Errorf("the edition's encryption document answered HTTP %d", response.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, editionMetadataMax+1))
 	if err != nil {
-		return nil, err
+		return nil, edgeDate, "document cut", fmt.Errorf("the edition's encryption document was cut: %w", err)
 	}
-	key, err := verifyEditionMetadata(raw, signingKey, now, route.ModelID)
+	key, err = verifyEditionMetadata(raw, signingKey, s.settings.Now(), route.ModelID)
 	if err != nil {
-		return nil, fmt.Errorf("the edition's encryption document could not be verified: %w", err)
+		return nil, edgeDate, err.Error(), fmt.Errorf("the edition's encryption document could not be verified: %w", err)
 	}
+	return key, edgeDate, "", nil
+}
+
+// forgetEditionKey drops a key the edge or the runtime refused: it is never used again, and the next request
+// waits for a new document instead of falling back on it.
+func (s *Server) forgetEditionKey(modelID, keyID string) {
 	s.editions.mu.Lock()
-	if s.editions.keys == nil {
-		s.editions.keys = map[string]*editionKey{}
+	defer s.editions.mu.Unlock()
+	if kept := s.editions.keys[modelID]; kept != nil && kept.keyID == keyID {
+		delete(s.editions.keys, modelID)
+		delete(s.editions.retryAt, modelID)
+		s.editionHealthLocked(modelID).RefusedKeys++
 	}
-	s.editions.keys[route.ModelID] = key
-	s.editions.mu.Unlock()
-	return key, nil
+}
+
+// editionHealthLocked is the route's record, made on first use; s.editions.mu is held.
+func (s *Server) editionHealthLocked(modelID string) *editionKeyHealth {
+	if s.editions.health == nil {
+		s.editions.health = map[string]*editionKeyHealth{}
+	}
+	health := s.editions.health[modelID]
+	if health == nil {
+		health = &editionKeyHealth{Failures: map[string]int64{}}
+		s.editions.health[modelID] = health
+	}
+	return health
+}
+
+// editionHealthSnapshot is a copy of every route's record.
+func (s *Server) editionHealthSnapshot() map[string]editionKeyHealth {
+	s.editions.mu.Lock()
+	defer s.editions.mu.Unlock()
+	out := make(map[string]editionKeyHealth, len(s.editions.health))
+	for modelID, health := range s.editions.health {
+		copied := *health
+		copied.Failures = make(map[string]int64, len(health.Failures))
+		for reason, count := range health.Failures {
+			copied.Failures[reason] = count
+		}
+		if health.IssuedAheadSeconds != nil {
+			value := *health.IssuedAheadSeconds
+			copied.IssuedAheadSeconds = &value
+		}
+		if health.EdgeClockAheadSeconds != nil {
+			value := *health.EdgeClockAheadSeconds
+			copied.EdgeClockAheadSeconds = &value
+		}
+		out[modelID] = copied
+	}
+	return out
 }
 
 // editionResponseHeaders are the answer's headers handed to the client as they came: the receipt and
@@ -281,7 +453,7 @@ func (s *Server) handleEditionCompletion(ctx context.Context, w http.ResponseWri
 	}
 	// One retry when the edge says the key the router encrypted to is no longer the runtime's.
 	for attempt := 0; attempt < 2; attempt++ {
-		key, err := s.editionKey(ctx, route, attempt > 0)
+		key, err := s.editionKey(ctx, route)
 		if err != nil {
 			s.settings.Logger.Printf("request=%s model=%s edition key: %v", requestID, route.ModelID, err)
 			s.writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", "the edition's encryption key is unavailable")
@@ -368,6 +540,8 @@ func (s *Server) handleEditionCompletion(ctx context.Context, w http.ResponseWri
 			rotated := code == "encryption_key_rotated" || code == "encryption_required" ||
 				response.StatusCode == http.StatusUnprocessableEntity || strings.HasPrefix(response.Header.Get("Content-Type"), "application/problem+json")
 			if attempt == 0 && rotated {
+				// that key is not the runtime's any more: dropped for good, and the next request waits for a new one
+				s.forgetEditionKey(route.ModelID, key.keyID)
 				continue
 			}
 			if retry := response.Header.Get("Retry-After"); retry != "" {

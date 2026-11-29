@@ -112,7 +112,7 @@ func (s *Server) handleEditionImage(w http.ResponseWriter, r *http.Request) {
 	named := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	// One retry when the edge says the key the router encrypted to is no longer the runtime's.
 	for attempt := 0; attempt < 2; attempt++ {
-		key, err := s.editionKey(ctx, route, attempt > 0)
+		key, err := s.editionKey(ctx, route)
 		if err != nil {
 			s.settings.Logger.Printf("request=%s image: edition key: %v", requestID, err)
 			s.writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", "the image model's encryption key is unavailable")
@@ -178,6 +178,8 @@ func (s *Server) handleEditionImage(w http.ResponseWriter, r *http.Request) {
 			rotated := code == "encryption_key_rotated" || code == "encryption_required" ||
 				response.StatusCode == http.StatusUnprocessableEntity || strings.HasPrefix(response.Header.Get("Content-Type"), "application/problem+json")
 			if attempt == 0 && rotated {
+				// that key is not the runtime's any more: dropped for good, and the next request waits for a new one
+				s.forgetEditionKey(route.ModelID, key.keyID)
 				continue
 			}
 			if retry := response.Header.Get("Retry-After"); retry != "" {

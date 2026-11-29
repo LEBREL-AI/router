@@ -38,6 +38,7 @@ import (
 const (
 	completionPath         = "/v1/chat/completions"
 	settlementHealthPath   = "/healthz/settlements"
+	editionHealthPath      = "/healthz/edition"
 	defaultMaxRequestBytes = 32 << 20
 	maxUpstreamBodyBytes   = 64 << 20
 	maxErrorBodyBytes      = 1 << 20
@@ -398,6 +399,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleReady(w, r, scoped)
 	case path == settlementHealthPath && scoped == nil:
 		s.handleSettlementHealth(w, r)
+	case path == editionHealthPath && scoped == nil:
+		s.handleEditionHealth(w, r)
 	case path == "/.well-known/proof-of-edition":
 		s.handleManifest(w, r, scoped)
 	case path == AttestationPath:
@@ -637,6 +640,30 @@ func (s *Server) handleSettlementHealth(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": s.settings.Signer.InstanceID, "signing_key_id": s.settings.Signer.KeyID, "settlements": health, "fields_left_out": s.leftOut.snapshot()})
+}
+
+// handleEditionHealth is what this instance knows of the edition's key, for monitors: the key in use and
+// when its document ends, the fetches of the document and the reason of each one that failed, the requests
+// served with the kept key past its document's end, the keys refused, and how this machine's clock stands
+// against the edge's and the runtime's. Like /healthz/settlements it answers only to HealthToken, and not at
+// all when none is set; it never says anything of a request.
+func (s *Server) handleEditionHealth(w http.ResponseWriter, r *http.Request) {
+	if s.settings.HealthToken == "" {
+		s.writeError(w, http.StatusNotFound, "not_found", "unknown path")
+		return
+	}
+	if r.Method != http.MethodGet {
+		s.writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
+	received := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if len(received) != len(s.settings.HealthToken) || !hmac.Equal([]byte(received), []byte(s.settings.HealthToken)) {
+		s.writeError(w, http.StatusUnauthorized, "unauthorized", "missing or wrong health token")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]any{"instance_id": s.settings.Signer.InstanceID, "now": s.settings.Now().Unix(), "editions": s.editionHealthSnapshot()})
 }
 
 func (s *Server) manifest(route *Route) (SignedDocument, string, error) {
