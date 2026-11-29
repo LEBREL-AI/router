@@ -114,6 +114,14 @@ func (s *Server) handleEditionImage(w http.ResponseWriter, r *http.Request) {
 	for attempt := 0; attempt < 2; attempt++ {
 		key, err := s.editionKey(ctx, route)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client left while the key was fetched
+			}
+			if errors.Is(context.Cause(ctx), errShutdownCut) {
+				w.Header().Set("Retry-After", "1")
+				s.writeError(w, http.StatusServiceUnavailable, "router_restarting", "the router is restarting; retry")
+				return
+			}
 			s.settings.Logger.Printf("request=%s image: edition key: %v", requestID, err)
 			s.writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", "the image model's encryption key is unavailable")
 			return

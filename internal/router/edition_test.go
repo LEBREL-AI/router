@@ -39,6 +39,11 @@ type fakeEdge struct {
 	metadataDelay  time.Duration
 	metadataStatus int
 	metadataSigner *Signer
+	// signedFirst signs the document with the key the runtime holds when it is asked, before the delay (a
+	// document on its way while the runtime restarts); attemptKeys is every completion's key id as it came,
+	// refused or not
+	signedFirst bool
+	attemptKeys []string
 }
 
 type fakeEdgeRequest struct {
@@ -64,6 +69,10 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 			e.mu.Lock()
 			e.metadataHits++
 			delay, status, signWith := e.metadataDelay, e.metadataStatus, e.metadataSigner
+			var names *Encryption
+			if e.signedFirst {
+				names = e.encryption
+			}
 			e.mu.Unlock()
 			if delay > 0 {
 				time.Sleep(delay)
@@ -79,7 +88,10 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 			if signWith == nil {
 				signWith = signer
 			}
-			document, err := e.encryptionNow().SignedMetadata(signWith, modelID, now())
+			if names == nil {
+				names = e.encryptionNow()
+			}
+			document, err := names.SignedMetadata(signWith, modelID, now())
 			if err != nil {
 				http.Error(w, err.Error(), 500)
 				return
@@ -98,6 +110,7 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 			_, _ = w.Write([]byte(`{"payload":{"kind":"receipt","request_id":"` + id + `"},"signature":"c2ln"}`))
 		case r.URL.Path == completionPath:
 			e.mu.Lock()
+			e.attemptKeys = append(e.attemptKeys, r.Header.Get(editionKeyIDHeader))
 			refuse, body, problem := e.refuseOnce, e.refuseBody, e.refuseProblem
 			e.refuseOnce, e.refuseProblem = 0, false
 			e.mu.Unlock()
@@ -213,6 +226,13 @@ func (e *fakeEdge) encryptionNow() *Encryption {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.encryption
+}
+
+// attempts is the key id of every completion that reached the edge, in order, refused or not.
+func (e *fakeEdge) attempts() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.attemptKeys...)
 }
 
 func (e *fakeEdge) requests() []fakeEdgeRequest {

@@ -43,20 +43,26 @@ const (
 	// editionKeyRefresh is how long before its document's end a kept key is fetched again; the key keeps
 	// serving meanwhile.
 	editionKeyRefresh = 30 * time.Second
-	// editionKeyStale is how long past its document's end the last verified key keeps serving while no new
-	// document can be had (the edge does not answer, or what it answers is refused). The runtime holds a key
-	// for a day and refuses one it no longer holds, and a key refused is never used again (forgetEditionKey);
-	// past this a request is refused rather than encrypted to a key no document has named for so long.
-	editionKeyStale = time.Hour
-	// editionKeyRetry spaces the fetches of a document that keep failing while a kept key still serves.
-	editionKeyRetry = 2 * time.Second
+	// editionKeyStale is how long past its document's end the last verified key may stand in while no new
+	// document can be had (the edge does not answer, or what it answers is refused): as long as the runtime
+	// itself goes on taking a key after the last document that named it (that document's end plus five
+	// minutes), and no longer, so an edge that withholds documents cannot keep the router on a key the
+	// runtime has replaced. A key refused is dropped at once (forgetEditionKey).
+	editionKeyStale = 5 * time.Minute
+	// editionKeyWait is how long a request past its document's end waits for the new document before the
+	// kept key stands in.
+	editionKeyWait = 3 * time.Second
+	// editionFetchSpacing is the least time between two fetches of the document while a kept key can serve.
+	editionFetchSpacing = 2 * time.Second
 	// editionKeyFetchTime bounds one fetch of the document.
 	editionKeyFetchTime = 12 * time.Second
-	// editionClockAhead is how far past this machine's clock a document may say it was issued. The document
-	// is the runtime's own (its signature is checked), so a runtime clock ahead of this machine's, or this
-	// machine's clock behind, is no reason to refuse it: on 28 Nov 2026 this machine's clock behind the
-	// runtime's refused the documents signed in their last seconds, and the edition answered 503 for hours.
-	editionClockAhead      = 10 * time.Minute
+	// editionClockAhead is how far past this machine's clock a document may say it was issued (as long as a
+	// document lives). The document is the runtime's own (its signature is checked), so a runtime clock
+	// ahead of this machine's, or this machine's behind, is no reason to refuse it: on 28 Nov 2026 this
+	// machine's clock behind the runtime's refused the documents signed in their last seconds, and the
+	// edition answered 503 for hours. A clock AHEAD of the runtime's cannot be helped this way (a document
+	// that looks ended cannot be told from an old one an edge replays): /healthz/edition shows it.
+	editionClockAhead      = 5 * time.Minute
 	editionRequestIDHeader = "X-Lebrel-Request-Id"
 	editionKeyIDHeader     = "X-Lebrel-Encryption-Key-Id"
 	editionTierHeader      = "X-Lebrel-Service-Tier"
@@ -94,6 +100,20 @@ func (e EditionConfig) SigningKey() (ed25519.PublicKey, error) {
 		return nil, errors.New("signing_key_b64 must be the base64 of a 32-byte Ed25519 public key")
 	}
 	return ed25519.PublicKey(raw), nil
+}
+
+// documentTimeError is a document refused for its time by this machine's clock; issued is the time the
+// document says it was issued (its signature is checked before), so a monitor sees how the clocks stand.
+type documentTimeError struct {
+	issued time.Time
+	future bool
+}
+
+func (e documentTimeError) Error() string {
+	if e.future {
+		return "document issued in the future"
+	}
+	return "document expired"
 }
 
 // editionKey is the runtime's encryption key as its signed document declares it, verified: issued and
@@ -164,8 +184,11 @@ func verifyEditionMetadata(raw []byte, signingKey ed25519.PublicKey, now time.Ti
 	if err1 != nil || err2 != nil || expiresAt-issuedAt <= 0 || expiresAt-issuedAt > 600 {
 		return nil, errors.New("invalid validity interval")
 	}
-	if issuedAt > now.Add(editionClockAhead).Unix() || expiresAt <= now.Unix() {
-		return nil, errors.New("expired or future configuration")
+	if issuedAt > now.Add(editionClockAhead).Unix() {
+		return nil, documentTimeError{issued: time.Unix(issuedAt, 0), future: true}
+	}
+	if expiresAt <= now.Unix() {
+		return nil, documentTimeError{issued: time.Unix(issuedAt, 0)}
 	}
 	if !hex64.MatchString(keyID) {
 		return nil, errors.New("invalid key identifier")
@@ -194,22 +217,23 @@ func verifyEditionMetadata(raw []byte, signingKey ed25519.PublicKey, now time.Ti
 	return &editionKey{identity: id, keyID: keyID, issued: time.Unix(issuedAt, 0), expires: time.Unix(expiresAt, 0)}, nil
 }
 
-// editionKeys keeps each edition route's last verified key, the one fetch of its document under way, when
-// a failed fetch may be tried again, and what is known of those fetches.
+// editionKeys keeps each edition route's last verified key, the one fetch of its document under way, the
+// earliest moment the next fetch may start while a kept key can serve, and what is known of those fetches.
 type editionKeys struct {
-	mu       sync.Mutex
-	keys     map[string]*editionKey
-	fetching map[string]*editionFetch
-	retryAt  map[string]time.Time
-	health   map[string]*editionKeyHealth
+	mu        sync.Mutex
+	keys      map[string]*editionKey
+	fetching  map[string]*editionFetch
+	nextFetch map[string]time.Time
+	health    map[string]*editionKeyHealth
 }
 
 // editionFetch is one fetch of a route's document, shared by every request that waits for it; key and err
-// are written before done is closed.
+// are written before done is closed. A fetch begun before a refusal is stale: what it brings is not kept.
 type editionFetch struct {
-	done chan struct{}
-	key  *editionKey
-	err  error
+	done  chan struct{}
+	stale bool
+	key   *editionKey
+	err   error
 }
 
 // editionKeyHealth is what this instance knows of one edition's key and of its fetches of the key's
@@ -224,19 +248,21 @@ type editionKeyHealth struct {
 	LastFailureAt      int64            `json:"last_failure_at,omitempty"`
 	ServedPastDocument int64            `json:"served_past_document"`
 	RefusedKeys        int64            `json:"refused_keys"`
-	// IssuedAheadSeconds is the last verified document's issue time minus this machine's clock when it came
-	// (a few seconds behind normally: the runtime signs a document every thirty seconds); EdgeClockAheadSeconds
-	// is the edge's Date minus this machine's clock at the edge's last answer. Together they tell whose clock is off.
+	// IssuedAheadSeconds is the issue time of the last document that came (kept, or refused for its time)
+	// minus this machine's clock then: a few seconds behind normally, as the runtime signs a document every
+	// thirty seconds. EdgeClockAheadSeconds is the edge's Date minus this machine's clock at the edge's last
+	// answer. Together they tell whose clock is off.
 	IssuedAheadSeconds    *int64 `json:"issued_ahead_seconds,omitempty"`
 	EdgeClockAheadSeconds *int64 `json:"edge_clock_ahead_seconds,omitempty"`
 }
 
-// editionKey is the key to encrypt a request to: the kept one while its document holds; from
-// editionKeyRefresh before the document's end, ONE fetch of the document for every request that needs it,
-// while the kept key goes on serving up to editionKeyStale past its document's end (the fetch under way, or
-// failing). A request with no key to use waits for that fetch. Before 1.4.7 every request fetched the
-// document for itself and a refused one cost the request: on 28 Nov 2026 the document was fetched up to 170
-// times a minute and the requests caught meanwhile were answered 503.
+// editionKey is the key to encrypt a request to. While its document holds, the kept one; in the document's
+// last editionKeyRefresh, the kept one while ONE fetch runs behind it. Past the document's end, the new
+// document is waited for (every request that needs it shares the one fetch); the kept key stands in only
+// when that document cannot be had in editionKeyWait, or a fetch has just been tried, and only up to
+// editionKeyStale past its document's end. A request with no key to use waits for the fetch. Before 1.4.7
+// every request fetched the document for itself and a refused document cost the request: on 28 Nov 2026
+// the document was fetched up to 170 times a minute and the requests caught meanwhile were answered 503.
 func (s *Server) editionKey(ctx context.Context, route *Route) (*editionKey, error) {
 	now := s.settings.Now()
 	s.editions.mu.Lock()
@@ -245,19 +271,48 @@ func (s *Server) editionKey(ctx context.Context, route *Route) (*editionKey, err
 		s.editions.mu.Unlock()
 		return kept, nil
 	}
-	usable := kept != nil && now.Before(kept.expires.Add(editionKeyStale))
 	fetch := s.editions.fetching[route.ModelID]
-	if fetch == nil && (!usable || !now.Before(s.editions.retryAt[route.ModelID])) {
-		fetch = s.startEditionFetchLocked(route)
-	}
-	if usable {
-		if !now.Before(kept.expires) {
-			s.editionHealthLocked(route.ModelID).ServedPastDocument++
+	spaced := !now.Before(s.editions.nextFetch[route.ModelID])
+	if kept != nil && now.Before(kept.expires) {
+		if fetch == nil && spaced {
+			s.startEditionFetchLocked(route, now)
 		}
 		s.editions.mu.Unlock()
 		return kept, nil
 	}
+	usable := kept != nil && now.Before(kept.expires.Add(editionKeyStale))
+	if fetch == nil {
+		if usable && !spaced {
+			s.editionHealthLocked(route.ModelID).ServedPastDocument++
+			s.editions.mu.Unlock()
+			return kept, nil
+		}
+		fetch = s.startEditionFetchLocked(route, now)
+	}
 	s.editions.mu.Unlock()
+	if usable {
+		wait := time.NewTimer(editionKeyWait)
+		defer wait.Stop()
+		select {
+		case <-fetch.done:
+			if fetch.err == nil {
+				return fetch.key, nil
+			}
+		case <-wait.C:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("the request ended while the edition's encryption document was fetched: %w", context.Cause(ctx))
+		}
+		// no new document: the kept key stands in, unless it was refused meanwhile
+		s.editions.mu.Lock()
+		still := s.editions.keys[route.ModelID] == kept
+		if still {
+			s.editionHealthLocked(route.ModelID).ServedPastDocument++
+		}
+		s.editions.mu.Unlock()
+		if still {
+			return kept, nil
+		}
+	}
 	select {
 	case <-fetch.done:
 		return fetch.key, fetch.err
@@ -267,22 +322,27 @@ func (s *Server) editionKey(ctx context.Context, route *Route) (*editionKey, err
 }
 
 // startEditionFetchLocked starts the one fetch of the route's document; s.editions.mu is held.
-func (s *Server) startEditionFetchLocked(route *Route) *editionFetch {
+func (s *Server) startEditionFetchLocked(route *Route, now time.Time) *editionFetch {
 	if s.editions.fetching == nil {
 		s.editions.fetching = map[string]*editionFetch{}
 	}
+	if s.editions.nextFetch == nil {
+		s.editions.nextFetch = map[string]time.Time{}
+	}
 	fetch := &editionFetch{done: make(chan struct{})}
 	s.editions.fetching[route.ModelID] = fetch
+	s.editions.nextFetch[route.ModelID] = now.Add(editionFetchSpacing)
 	go s.runEditionFetch(route, fetch)
 	return fetch
 }
 
 // runEditionFetch fetches and verifies the route's document once, on its own time (the request that started
-// it may leave; the others wait for it), keeps the key it names, and writes down how it went.
+// it may leave; the others wait for it), keeps the key it names unless a refusal made the fetch stale, and
+// writes down how it went.
 func (s *Server) runEditionFetch(route *Route, fetch *editionFetch) {
 	ctx, cancel := context.WithTimeout(context.Background(), editionKeyFetchTime)
 	defer cancel()
-	key, edgeDate, reason, err := s.fetchEditionDocument(ctx, route)
+	key, edgeDate, reason, err := s.fetchEditionDocumentGuarded(ctx, route)
 	now := s.settings.Now()
 	s.editions.mu.Lock()
 	health := s.editionHealthLocked(route.ModelID)
@@ -291,19 +351,23 @@ func (s *Server) runEditionFetch(route *Route, fetch *editionFetch) {
 		ahead := int64(edgeDate.Sub(now) / time.Second)
 		health.EdgeClockAheadSeconds = &ahead
 	}
-	if err == nil {
-		if s.editions.keys == nil {
-			s.editions.keys = map[string]*editionKey{}
-		}
-		s.editions.keys[route.ModelID] = key
-		delete(s.editions.retryAt, route.ModelID)
+	var timing documentTimeError
+	switch {
+	case err == nil:
 		ahead := int64(key.issued.Sub(now) / time.Second)
-		health.KeyID, health.DocumentEndsAt, health.VerifiedAt, health.IssuedAheadSeconds = key.keyID[:16], key.expires.Unix(), now.Unix(), &ahead
-	} else {
-		if s.editions.retryAt == nil {
-			s.editions.retryAt = map[string]time.Time{}
+		health.IssuedAheadSeconds = &ahead
+		if !fetch.stale {
+			if s.editions.keys == nil {
+				s.editions.keys = map[string]*editionKey{}
+			}
+			s.editions.keys[route.ModelID] = key
+			health.KeyID, health.DocumentEndsAt, health.VerifiedAt = key.keyID[:16], key.expires.Unix(), now.Unix()
 		}
-		s.editions.retryAt[route.ModelID] = now.Add(editionKeyRetry)
+	case errors.As(err, &timing):
+		ahead := int64(timing.issued.Sub(now) / time.Second)
+		health.IssuedAheadSeconds = &ahead
+		fallthrough
+	default:
 		health.Failures[reason]++
 		health.LastFailure, health.LastFailureAt = reason, now.Unix()
 	}
@@ -316,6 +380,17 @@ func (s *Server) runEditionFetch(route *Route, fetch *editionFetch) {
 	}
 	fetch.key, fetch.err = key, err
 	close(fetch.done)
+}
+
+// fetchEditionDocumentGuarded is fetchEditionDocument with a panic turned into a failed fetch, so a fetch
+// that runs on its own goroutine can never take the process down.
+func (s *Server) fetchEditionDocumentGuarded(ctx context.Context, route *Route) (key *editionKey, edgeDate time.Time, reason string, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			key, reason, err = nil, "fetch failed unexpectedly", fmt.Errorf("the edition's encryption document fetch failed unexpectedly: %v", recovered)
+		}
+	}()
+	return s.fetchEditionDocument(ctx, route)
 }
 
 // fetchEditionDocument reads and verifies the route's document; reason names a failure in a few fixed words
@@ -352,15 +427,22 @@ func (s *Server) fetchEditionDocument(ctx context.Context, route *Route) (key *e
 	return key, edgeDate, "", nil
 }
 
-// forgetEditionKey drops a key the edge or the runtime refused: it is never used again, and the next request
-// waits for a new document instead of falling back on it.
+// forgetEditionKey drops a key the edge or the runtime refused: it does not stand in again, a fetch begun
+// before the refusal is made stale (it may bring that key back), and the next request waits for a new
+// document of its own.
 func (s *Server) forgetEditionKey(modelID, keyID string) {
 	s.editions.mu.Lock()
 	defer s.editions.mu.Unlock()
 	if kept := s.editions.keys[modelID]; kept != nil && kept.keyID == keyID {
 		delete(s.editions.keys, modelID)
-		delete(s.editions.retryAt, modelID)
-		s.editionHealthLocked(modelID).RefusedKeys++
+		delete(s.editions.nextFetch, modelID)
+		if fetch := s.editions.fetching[modelID]; fetch != nil {
+			fetch.stale = true
+			delete(s.editions.fetching, modelID)
+		}
+		health := s.editionHealthLocked(modelID)
+		health.RefusedKeys++
+		health.KeyID, health.DocumentEndsAt = "", 0
 	}
 }
 
@@ -455,6 +537,15 @@ func (s *Server) handleEditionCompletion(ctx context.Context, w http.ResponseWri
 	for attempt := 0; attempt < 2; attempt++ {
 		key, err := s.editionKey(ctx, route)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return // the client left while the key was fetched
+			}
+			if errors.Is(context.Cause(ctx), errShutdownCut) {
+				// a shutdown cut the wait for the key with the client still there: told to retry
+				w.Header().Set("Retry-After", "1")
+				s.writeError(w, http.StatusServiceUnavailable, "router_restarting", "the router is restarting; retry")
+				return
+			}
 			s.settings.Logger.Printf("request=%s model=%s edition key: %v", requestID, route.ModelID, err)
 			s.writeError(w, http.StatusServiceUnavailable, "encryption_unavailable", "the edition's encryption key is unavailable")
 			return
