@@ -344,7 +344,7 @@ func TestTheProductionRoutesFileLoads(t *testing.T) {
 			owners[u.Name] = route.ModelID
 		}
 	}
-	if routed != 9 {
-		t.Fatalf("%d routed models in the production file, 9 expected", routed)
+	if routed != 10 {
+		t.Fatalf("%d routed models in the production file, 10 expected", routed)
 	}
 }

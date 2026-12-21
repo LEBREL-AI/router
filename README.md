@@ -165,12 +165,13 @@ receipt checks it against the keys they pin.
 ## Production: Alibaba Model Studio first, the labs behind
 
 Since 6 November 2026 the routes Model Studio serves (the two DeepSeek, GLM-5.3, Kimi K3, Kimi K3.1 Pro
-since 11 November, the two Qwen3.8, and Qwen4 Max since 16 November) go first to Alibaba Cloud Model Studio's copy of each model (`dialect: "alibaba"`, `DASHSCOPE_API_KEY`;
+since 11 November, the two Qwen3.8, Qwen4 Max since 16 November, and GLM-5.4 since 22 December; DeepSeek V4.1
+Flash is the 1214 revision since that day) go first to Alibaba Cloud Model Studio's copy of each model (`dialect: "alibaba"`, `DASHSCOPE_API_KEY`;
 `base_url_env: ALIBABA_MODEL_STUDIO_BASE_URL` may move the endpoint to the workspace form of the
 same service, and the signed manifest keeps naming the public one). The previous upstreams stay
 behind as fallback: OpenRouter pinned to the lab for DeepSeek and Qwen (`dialect: "openrouter"`,
 `provider.order` = the lab, `allow_fallbacks: false`), then DeepSeek's own API; Z.ai's and
-Moonshot AI's own APIs for GLM-5.3 and the two Kimi. A fallback is taken on a transport error, a 5xx,
+Moonshot AI's own APIs for GLM-5.4, GLM-5.3 and the two Kimi. A fallback is taken on a transport error, a 5xx,
 or a refusal of Lebrel's credential or credit (401, 402 and 403 fail over like a 503); each
 upstream has `timeout_seconds` (default 90) to answer with headers, and `long_timeout_seconds`
 instead for a request whose body reaches `long_body_bytes` (a very long context takes its host
