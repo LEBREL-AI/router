@@ -261,6 +261,24 @@ A chat completion goes to its host as the route allows, not as it came (release 
   be one (no prompt tokens, a trillion of them) is no count. An account whose prompt a host counted beyond its hold
   is held for a day at the most a prompt can be counted at, a token a byte.
 
+## What a coding agent hears
+
+Claude Code speaks the Messages format and Codex the Responses one: both are translated here to a chat completion and
+back (release 1.4.9, 28 December 2026).
+
+- **The level of reasoning asked for reaches the edition.** `output_config.effort` (Claude Code's `/effort`) and
+  `reasoning.effort` (Codex's `model_reasoning_effort`) go to it as `reasoning_effort`. Thinking turned off stays off.
+  A request that names no level, or one the edition does not have, reasons at its highest, as before. A routed model is
+  asked nothing it was not asked before: each host takes names of its own.
+- **A stream gives a sign of life while the model reasons, or while a long request waits its turn.** Neither format has
+  an event for either, and both programs hang up on five minutes without one. After 14 seconds without an event, what
+  the answer's own stream brings meanwhile (a keep-alive, a piece of reasoning) is passed on as a `ping`, or as
+  `response.in_progress` again. Nothing from that stream, nothing to the client: a dead answer is never made to look alive.
+- **A cut answer says that it was cut.** A chat completion stream that ends with neither `[DONE]`, a `finish_reason` nor
+  an error of its own ends in an error event with the code `incomplete_stream`, whichever model answers. The Messages
+  and Responses streams end in their own format's error.
+- **What a host writes past `[DONE]` changes nothing** in what a routed answer is charged, in any of the three formats.
+
 ## Settlement is owed, never waited for
 
 The money of a request is decided when the upstream answers; telling the control plane is
