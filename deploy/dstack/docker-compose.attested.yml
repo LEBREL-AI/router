@@ -15,7 +15,7 @@
 # Image digest: 1.3.7 (RELEASES.md), the first image that knows these settings.
 services:
   router:
-    image: ghcr.io/lebrel-ai/router@sha256:1e94b081b571ce170e8778e7e7f12c860fb1e1720ebdb2d3f4d51470ed7e889a
+    image: ghcr.io/lebrel-ai/router@sha256:d4bbec33b85624f31fee8d87cbde6eaecfe084f366ebbcfd0018e5e2abce22ae
     restart: unless-stopped
     # DRAIN_SECONDS, then SHUTDOWN_SECONDS for the answers in flight, then what is owed goes out.
     stop_grace_period: 670s
