@@ -676,6 +676,11 @@ func (s *responsesStream) Finish() []formatEvent {
 	return events
 }
 
+// Heartbeat says again that the response is in progress: the Responses format has no ping, and Codex counts events alone.
+func (s *responsesStream) Heartbeat() []formatEvent {
+	return []formatEvent{s.event("response.in_progress", map[string]any{"response": s.snapshot()})}
+}
+
 // Abort ends a stream that did not complete: the format's error event, in sequence, so the tool
 // never takes a cut answer for a whole one.
 func (s *responsesStream) Abort(message string) []formatEvent {

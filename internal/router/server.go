@@ -48,6 +48,8 @@ const (
 	defaultAcceptTimeout   = 3 * time.Second
 	defaultAlertAge        = 5 * time.Second
 	defaultAbandonAfter    = 10 * time.Second
+	// just under the 15 s between the keep-alives of the runtime, so that each of them is passed on
+	defaultFormatHeartbeat = 14 * time.Second
 	peerReceiptTimeout     = 2 * time.Second
 	// a peer's published key is taken as read for this long, and read again at most this often
 	peerKeyFor              = 10 * time.Minute
@@ -135,6 +137,9 @@ type Settings struct {
 	// as a route in trouble (default 10 s): many of those are an outage no upstream error shows.
 	Alert        func(string)
 	AbandonAfter time.Duration
+	// FormatHeartbeat is how long a streamed Messages or Responses answer may go without an event before a sign
+	// of life of the inner stream is passed on as one (default 14 s; format.go).
+	FormatHeartbeat time.Duration
 	// Patience is how long, and how, a request waits for a route whose upstreams all refuse for the
 	// moment before the customer is told (patience.go).
 	Patience        Patience
@@ -240,6 +245,9 @@ func New(settings Settings) (*Server, error) {
 	}
 	if settings.AbandonAfter <= 0 {
 		settings.AbandonAfter = defaultAbandonAfter
+	}
+	if settings.FormatHeartbeat <= 0 {
+		settings.FormatHeartbeat = defaultFormatHeartbeat
 	}
 	settings.Patience = settings.Patience.withDefaults()
 	if settings.PeerClient == nil {
@@ -2089,11 +2097,15 @@ func (s *Server) finishStream(w http.ResponseWriter, response *http.Response, up
 	reader := bufio.NewReaderSize(response.Body, streamBufferBytes)
 	var usage model.Usage
 	var sawUsage, sawDone, clientGone bool
+	var finished, failed bool // the model ended its answer; the stream said itself that it did not
 	var text strings.Builder
 	events, reasoningRunes := 0, 0
 	var servedModel, provider, responseID, systemFingerprint string
 	for {
 		line, err := reader.ReadBytes('\n')
+		if err != nil && brokenEvent(line) {
+			break // the half of an event a cut left: nothing a client can read
+		}
 		if len(line) > 0 {
 			if _, werr := w.Write(line); werr != nil {
 				// the customer is gone, or stopped reading past a cut's grace: this line never
@@ -2117,12 +2129,14 @@ func (s *Server) finishStream(w http.ResponseWriter, response *http.Response, up
 						usage, sawUsage = parsed, true
 					}
 					var event struct {
-						ID                string `json:"id"`
-						Model             string `json:"model"`
-						Provider          string `json:"provider"`
-						SystemFingerprint string `json:"system_fingerprint"`
+						ID                string          `json:"id"`
+						Model             string          `json:"model"`
+						Provider          string          `json:"provider"`
+						SystemFingerprint string          `json:"system_fingerprint"`
+						Error             json.RawMessage `json:"error"`
 						Choices           []struct {
-							Delta struct {
+							FinishReason json.RawMessage `json:"finish_reason"`
+							Delta        struct {
 								Content          string          `json:"content"`
 								ReasoningContent json.RawMessage `json:"reasoning_content"`
 								Reasoning        json.RawMessage `json:"reasoning"`
@@ -2148,7 +2162,9 @@ func (s *Server) finishStream(w http.ResponseWriter, response *http.Response, up
 						if event.SystemFingerprint != "" {
 							systemFingerprint = boundedID(event.SystemFingerprint)
 						}
+						failed = failed || named(event.Error)
 						if len(event.Choices) > 0 {
+							finished = finished || textOf(event.Choices[0].FinishReason) != ""
 							delta := event.Choices[0].Delta
 							// labs name it one way or the other, some both for compatibility: once
 							reasoning := textOf(delta.ReasoningContent)
@@ -2173,6 +2189,10 @@ func (s *Server) finishStream(w http.ResponseWriter, response *http.Response, up
 		if err != nil {
 			break
 		}
+	}
+	if !sawDone && !finished && !failed && !clientGone && !customerLeft(response) {
+		s.settings.Logger.Printf("request=%s model=%s upstream=%s answer ended before its end: the client is told", requestID, route.ModelID, upstream.Name)
+		writeStreamCut(w)
 	}
 	// A shutdown cut it, whatever the customer did meanwhile (one who stopped reading fails a write
 	// on the cut's grace): what reached the customer is what is charged, an estimate (the receipt

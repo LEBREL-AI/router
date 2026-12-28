@@ -44,6 +44,8 @@ type fakeEdge struct {
 	// refused or not
 	signedFirst bool
 	attemptKeys []string
+	// streams, when set, writes a streamed answer in place of the one below, in plaintext before encryption
+	streams func(http.ResponseWriter)
 }
 
 type fakeEdgeRequest struct {
@@ -153,6 +155,13 @@ func newFakeEdge(t *testing.T, modelID string, now func() time.Time) *fakeEdge {
 			if payload["stream"] == true {
 				ew.Header().Set("Content-Type", "text/event-stream")
 				ew.WriteHeader(200)
+				e.mu.Lock()
+				streams := e.streams
+				e.mu.Unlock()
+				if streams != nil {
+					streams(ew)
+					return
+				}
 				for _, chunk := range []string{
 					`{"id":"s","model":"deepseek-v41","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}`,
 					`{"id":"s","model":"deepseek-v41","choices":[{"index":0,"delta":{"content":" world"}}]}`,

@@ -647,6 +647,11 @@ func (s *anthropicStream) Finish() []formatEvent {
 	return events
 }
 
+// Heartbeat is the ping the Messages format allows anywhere in a stream.
+func (s *anthropicStream) Heartbeat() []formatEvent {
+	return []formatEvent{{Name: "ping", Data: map[string]any{"type": "ping"}}}
+}
+
 // Abort ends a stream that did not complete: the format's error event, so the tool never takes a
 // cut answer (a half-written tool call among it) for a whole one.
 func (s *anthropicStream) Abort(message string) []formatEvent {

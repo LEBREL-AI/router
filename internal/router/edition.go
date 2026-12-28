@@ -666,14 +666,20 @@ func (s *Server) handleEditionCompletion(ctx context.Context, w http.ResponseWri
 		w.WriteHeader(response.StatusCode)
 		flusher, _ := w.(http.Flusher)
 		buffer := make([]byte, 32<<10)
+		var watch streamWatch
+		clientGone := false
 		for {
 			n, readErr := response.Body.Read(buffer)
 			if n > 0 {
 				if _, writeErr := w.Write(buffer[:n]); writeErr != nil {
+					clientGone = true
 					break
 				}
 				if flusher != nil {
 					flusher.Flush()
+				}
+				if stream {
+					_, _ = watch.Write(buffer[:n])
 				}
 			}
 			if readErr != nil {
@@ -682,6 +688,10 @@ func (s *Server) handleEditionCompletion(ctx context.Context, w http.ResponseWri
 				}
 				break
 			}
+		}
+		if stream && !clientGone && r.Context().Err() == nil && response.StatusCode == http.StatusOK && strings.HasPrefix(w.Header().Get("Content-Type"), "text/event-stream") && watch.cut() {
+			s.settings.Logger.Printf("request=%s model=%s edition answer ended before its end: the client is told", requestID, route.ModelID)
+			writeStreamCut(w)
 		}
 		response.Body.Close()
 		endCall(nil)

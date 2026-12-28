@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"lebrel-router/internal/auth"
 )
@@ -119,6 +120,26 @@ func clientTurnedThinkingOff(format formatKind, request map[string]any) bool {
 	}
 	reasoning, _ := request["reasoning"].(map[string]any)
 	return reasoning["effort"] == "none"
+}
+
+// editionEfforts are the levels of reasoning the edition's runtime reads from a chat completion's reasoning_effort
+// (minimal as low, medium as high, xhigh as max). "none" is not one of them here: it is thinking turned off.
+var editionEfforts = map[string]bool{"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true}
+
+// clientEffort is the level of reasoning a request asks for in its own format's words: a Responses reasoning.effort
+// (Codex's model_reasoning_effort) or a Messages output_config.effort (Claude Code's /effort). It is empty when the
+// request names none, or one the edition has no level for: those are served as they always were, thinking at its fullest.
+func clientEffort(format formatKind, request map[string]any) string {
+	holder := "reasoning"
+	if format == formatAnthropic {
+		holder = "output_config"
+	}
+	settings, _ := request[holder].(map[string]any)
+	effort, _ := settings["effort"].(string)
+	if !editionEfforts[effort] {
+		return ""
+	}
+	return effort
 }
 
 // handleFormatted serves a Messages or Responses request: translated to a chat completion, run through
@@ -236,10 +257,15 @@ func (s *Server) handleFormatted(w http.ResponseWriter, r *http.Request, scoped 
 		// thinking switch, it is turned on, as the local proxy turned it on. The priority tier is asked
 		// for with the header a tool can add.
 		// A request that says no thinking in its own format's words gets none: it is billed as output.
+		// One that names a level of reasoning gets that level; the runtime takes one switch or the other, never both.
 		if off := clientTurnedThinkingOff(format, request); off {
 			chat["thinking"] = false
 		} else if !namesThinking(chat) {
-			chat["thinking"] = true
+			if effort := clientEffort(format, request); effort != "" {
+				chat["reasoning_effort"] = effort
+			} else {
+				chat["thinking"] = true
+			}
 		}
 		if r.Header.Get(editionTierHeader) == "priority" {
 			chat["service_tier"] = "priority"
@@ -345,6 +371,7 @@ func (s *Server) handleFormatted(w http.ResponseWriter, r *http.Request, scoped 
 		Push(map[string]any) []formatEvent
 		Finish() []formatEvent
 		Abort(string) []formatEvent
+		Heartbeat() []formatEvent
 	}
 	if format == formatAnthropic {
 		translator = newAnthropicStream(route.ModelID, requestID)
@@ -355,7 +382,11 @@ func (s *Server) handleFormatted(w http.ResponseWriter, r *http.Request, scoped 
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
+	written := time.Now()
 	write := func(events []formatEvent) bool {
+		if len(events) == 0 {
+			return true
+		}
 		for _, event := range events {
 			data, err := json.Marshal(event.Data)
 			if err != nil {
@@ -368,7 +399,18 @@ func (s *Server) handleFormatted(w http.ResponseWriter, r *http.Request, scoped 
 		if flusher != nil {
 			flusher.Flush()
 		}
+		written = time.Now()
 		return true
+	}
+	// These formats have no event for what the model reasons nor for a request that waits its turn, and the tools
+	// that speak them hang up on five minutes without one. What the inner stream brings meanwhile (its keep-alive
+	// comments, its reasoning) is the sign that the answer is alive: passed on as the format's own, now and then.
+	// Nothing from the inner stream, nothing to the client: a dead answer is never made to look alive.
+	alive := func() bool {
+		if time.Since(written) < s.settings.FormatHeartbeat {
+			return true
+		}
+		return write(translator.Heartbeat())
 	}
 	if !write(translator.Start()) {
 		return
@@ -408,6 +450,10 @@ func (s *Server) handleFormatted(w http.ResponseWriter, r *http.Request, scoped 
 			}
 		case strings.HasPrefix(line, "data:"):
 			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		}
+		// between events only: a line that is part of one is about to be heard by itself
+		if !done && len(data) == 0 && !alive() {
+			return
 		}
 	}
 	if !done && !aborted {
