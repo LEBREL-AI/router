@@ -2109,8 +2109,9 @@ func (s *Server) finishStream(w http.ResponseWriter, response *http.Response, up
 		if len(line) > 0 {
 			if _, werr := w.Write(line); werr != nil {
 				// the customer is gone, or stopped reading past a cut's grace: this line never
-				// reached them
-				clientGone = true
+				// reached them. Past [DONE] they had the whole answer (Messages and Responses stop
+				// reading there), and what a lab writes after it does not make it an abandoned one.
+				clientGone = !sawDone
 				break
 			}
 			if flusher != nil {

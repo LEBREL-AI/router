@@ -309,3 +309,49 @@ func TestTheStreamWatchReadsAnEndHoweverItIsSplit(t *testing.T) {
 		}
 	}
 }
+
+// A lab may write past its [DONE] (a blank line, a comment). The Messages and Responses streams stop reading at the
+// end of the answer, and the answer they had whole is charged by its usage, as a chat client's is, never at the maximum.
+func TestWhatALabWritesPastTheEndIsNotCharged(t *testing.T) {
+	var past []string
+	up := newFakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, piece := range append([]string{
+			`data: {"id":"s","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}` + "\n\n",
+			`data: {"id":"s","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n",
+			`data: {"id":"s","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}` + "\n\n",
+			"data: [DONE]\n\n",
+		}, past...) {
+			_, _ = io.WriteString(w, piece)
+			w.(http.Flusher).Flush()
+		}
+	})
+	h := newHarnessWith(t, routeFor(upstream("deepseek/api", up.server.URL, 1)), board, func(s *Settings) { s.EdgeProxySecret, s.DirectClients = "edge-secret", true })
+	charged := func(path, body string) int64 {
+		before := h.balance(t)
+		response := agentPost(t, h, path, body)
+		if _, err := io.ReadAll(response.Body); err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d, %v", path, response.StatusCode, err)
+		}
+		requestID := response.Header.Get("X-Request-ID")
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if _, settled := h.receipts.Get(requestID); settled {
+				return before - h.balance(t)
+			}
+		}
+		t.Fatalf("%s: never settled", path)
+		return 0
+	}
+	const chat = `{"model":"deepseek/deepseek-v4.1-flash","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	want := charged("/v1/chat/completions", chat)
+	for _, past = range [][]string{nil, {"\n"}, {"\n\n"}, {": bye\n\n"}, {": bye\n", "\n", ": bye\n\n"}} {
+		for path, body := range map[string]string{
+			"/v1/chat/completions": chat, "/v1/messages": chat,
+			"/v1/responses": `{"model":"deepseek/deepseek-v4.1-flash","stream":true,"max_output_tokens":64,"input":"hi"}`,
+		} {
+			if got := charged(path, body); got != want {
+				t.Errorf("%s with %q past the end was charged %d, want %d", path, past, got, want)
+			}
+		}
+	}
+}
